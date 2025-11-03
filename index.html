@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Muffin vs Chihuahua — Auto realtime</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <style>
+    body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#0b1320;color:#e6f1ff}
+    .wrap{max-width:960px;margin:0 auto;padding:18px}
+    #status{opacity:.9;margin:8px 0 14px}
+    #resultado{font-weight:800;font-size:2.2rem;margin:8px 0 0}
+    .pane{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+    canvas{width:100%;height:auto;border:1px solid #2a3553;border-radius:10px;background:#0f1930}
+    @media (max-width:900px){.pane{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1 style="margin:0 0 4px">Muffin vs Chihuahua — Tiempo real</h1>
+  <div id="status">Cargando…</div>
+  <div class="pane">
+    <canvas id="view" width="400" height="400"></canvas>
+    <div>
+      <div id="resultado">—</div>
+      <p style="opacity:.8;margin-top:10px">Abra esta página desde un servidor (no <code>file://</code>). El modelo se
+      carga con corrección de nombres y comienza a inferir automáticamente.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+(async () => {
+  const CLASES = ['Chihuahua','Muffin'];
+  const size = 400;
+  const view = document.getElementById('view');
+  const ctx  = view.getContext('2d');
+  const status = document.getElementById('status');
+  const outEl = document.getElementById('resultado');
+  let modelo = null;
+  let video;
+
+  // --- Cargar modelo (parche InputLayer + quitar prefijo "sequential/") ---
+  async function loadModelFixed(){
+    const bust='?v='+Date.now();
+    const j = await (await fetch('model.json'+bust,{cache:'no-store'})).json();
+
+    // Reparar InputLayer para TFJS
+    (j.modelTopology?.model_config?.config?.layers||[]).forEach(L=>{
+      if(L.class_name==='InputLayer' && L.config?.batch_shape && !L.config.batch_input_shape){
+        L.config.batch_input_shape=L.config.batch_shape;
+        delete L.config.batch_shape;
+      }
+    });
+
+    // Descargar pesos y unir
+    const specs=[]; const buffers=[];
+    for(const g of (j.weightsManifest||[])){
+      if(g.weights) specs.push(...g.weights);
+      for(const p of (g.paths||[])){
+        const r=await fetch(p+bust,{cache:'no-store'});
+        buffers.push(new Uint8Array(await r.arrayBuffer()));
+      }
+    }
+    let total=0; for(const b of buffers) total+=b.byteLength;
+    const merged=new Uint8Array(total); let off=0;
+    for(const b of buffers){ merged.set(b,off); off+=b.byteLength; }
+    const weightData=merged.buffer;
+
+    // Quitar prefijo de nombres
+    const stripped = specs.map(s=>{
+      const c={...s};
+      if(c.name && c.name.startsWith('sequential/')) c.name=c.name.replace(/^sequential\//,'');
+      return c;
+    });
+
+    const artifacts={ modelTopology:j.modelTopology, format:'layers-model',
+                      weightSpecs:stripped, weightData };
+    const h=tf.io.fromMemory(artifacts);
+    return tf.loadLayersModel(h);
+  }
+
+  // --- Cámara ---
+  async function startCamera(){
+    video = document.createElement('video');
+    video.setAttribute('playsinline', 'true');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'user', width:size, height:size}, audio:false
+    });
+    video.srcObject = stream;
+    await video.play();
+  }
+
+  // --- Bucle de dibujo + inferencia (throttle) ---
+  let lastPred = 0;
+  const intervalMs = 140; // ajusta si quieres más/menos FPS de inferencia
+
+  function loop(ts){
+    if (video && video.readyState >= 2){
+      ctx.drawImage(video, 0, 0, size, size);
+      if (modelo && ts - lastPred > intervalMs){
+        lastPred = ts;
+        tf.tidy(() => {
+          const x = tf.browser.fromPixels(video)
+              .resizeBilinear([150,150])
+              .toFloat().div(255)
+              .expandDims(0);                // [1,150,150,3]
+          const prob = modelo.predict(x).dataSync()[0];
+          const idx = prob > 0.5 ? 1 : 0;
+          outEl.innerHTML = `${CLASES[idx]} <small style="opacity:.8">(p=${prob.toFixed(2)})</small>`;
+        });
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  try{
+    status.textContent = 'Cargando modelo…';
+    modelo = await loadModelFixed();
+    status.textContent = 'Modelo cargado. Abriendo cámara…';
+    await startCamera();
+    status.textContent = 'Listo: prediciendo en tiempo real.';
+    requestAnimationFrame(loop);
+  }catch(e){
+    console.error(e);
+    status.textContent = 'Error: ' + e.message;
+  }
+})();
+</script>
+</body>
+</html>
