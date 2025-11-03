@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Muffin vs Chihuahua — Auto realtime</title>
+  <title>Muffin vs Chihuahua — Auto realtime + Flip Always</title>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
   <style>
     body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#0b1320;color:#e6f1ff}
@@ -12,6 +12,9 @@
     #resultado{font-weight:800;font-size:2.2rem;margin:8px 0 0}
     .pane{display:grid;grid-template-columns:1fr 1fr;gap:18px}
     canvas{width:100%;height:auto;border:1px solid #2a3553;border-radius:10px;background:#0f1930}
+    .toolbar{display:flex;gap:10px;align-items:center;margin:8px 0 14px}
+    button{background:#1e2a4a;color:#e6f1ff;border:1px solid #2a3553;border-radius:8px;padding:8px 12px;cursor:pointer}
+    button:hover{background:#28355a}
     @media (max-width:900px){.pane{grid-template-columns:1fr}}
   </style>
 </head>
@@ -19,12 +22,20 @@
 <div class="wrap">
   <h1 style="margin:0 0 4px">Muffin vs Chihuahua — Tiempo real</h1>
   <div id="status">Cargando…</div>
+
+  <div class="toolbar">
+    <button id="btnFlip" title="Cambiar entre cámara frontal y trasera">📷 Voltear cámara</button>
+    <small id="camInfo" style="opacity:.8"></small>
+  </div>
+
   <div class="pane">
     <canvas id="view" width="400" height="400"></canvas>
     <div>
       <div id="resultado">—</div>
-      <p style="opacity:.8;margin-top:10px">Abra esta página desde un servidor (no <code>file://</code>). El modelo se
-      carga con corrección de nombres y comienza a inferir automáticamente.</p>
+      <p style="opacity:.8;margin-top:10px">
+        Esta versión inicia automáticamente la cámara y predice en tiempo real.
+        Puedes usar el botón <b>Voltear cámara</b>.
+      </p>
     </div>
   </div>
 </div>
@@ -37,15 +48,18 @@
   const ctx  = view.getContext('2d');
   const status = document.getElementById('status');
   const outEl = document.getElementById('resultado');
+  const btnFlip = document.getElementById('btnFlip');
+  const camInfo = document.getElementById('camInfo');
+
   let modelo = null;
   let video;
+  let currentFacing = 'user'; // 'user' | 'environment'
 
-  // --- Cargar modelo (parche InputLayer + quitar prefijo "sequential/") ---
+  // --- Cargar modelo (InputLayer fix + quitar prefijo sequential/) ---
   async function loadModelFixed(){
     const bust='?v='+Date.now();
     const j = await (await fetch('model.json'+bust,{cache:'no-store'})).json();
 
-    // Reparar InputLayer para TFJS
     (j.modelTopology?.model_config?.config?.layers||[]).forEach(L=>{
       if(L.class_name==='InputLayer' && L.config?.batch_shape && !L.config.batch_input_shape){
         L.config.batch_input_shape=L.config.batch_shape;
@@ -53,7 +67,6 @@
       }
     });
 
-    // Descargar pesos y unir
     const specs=[]; const buffers=[];
     for(const g of (j.weightsManifest||[])){
       if(g.weights) specs.push(...g.weights);
@@ -67,7 +80,6 @@
     for(const b of buffers){ merged.set(b,off); off+=b.byteLength; }
     const weightData=merged.buffer;
 
-    // Quitar prefijo de nombres
     const stripped = specs.map(s=>{
       const c={...s};
       if(c.name && c.name.startsWith('sequential/')) c.name=c.name.replace(/^sequential\//,'');
@@ -81,19 +93,41 @@
   }
 
   // --- Cámara ---
-  async function startCamera(){
-    video = document.createElement('video');
-    video.setAttribute('playsinline', 'true');
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video:{facingMode:'user', width:size, height:size}, audio:false
-    });
-    video.srcObject = stream;
-    await video.play();
+  function stopCamera(){
+    if (video && video.srcObject){
+      video.srcObject.getTracks().forEach(t => t.stop());
+      video.srcObject = null;
+    }
   }
 
-  // --- Bucle de dibujo + inferencia (throttle) ---
+  async function startCamera(facing='user'){
+    stopCamera();
+    video = document.createElement('video');
+    video.setAttribute('playsinline', 'true');
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{
+        width:size, height:size,
+        facingMode: { ideal: facing }
+      },
+      audio:false
+    });
+
+    video.srcObject = stream;
+    await video.play();
+    view.style.transform = (facing === 'user') ? 'scaleX(-1)' : 'none';
+
+    
+  }
+
+  async function toggleCamera(){
+    currentFacing = (currentFacing === 'user') ? 'environment' : 'user';
+    await startCamera(currentFacing);
+  }
+
+  // --- Bucle de dibujo + inferencia ---
   let lastPred = 0;
-  const intervalMs = 140; // ajusta si quieres más/menos FPS de inferencia
+  const intervalMs = 140;
 
   function loop(ts){
     if (video && video.readyState >= 2){
@@ -104,7 +138,7 @@
           const x = tf.browser.fromPixels(video)
               .resizeBilinear([150,150])
               .toFloat().div(255)
-              .expandDims(0);                // [1,150,150,3]
+              .expandDims(0);
           const prob = modelo.predict(x).dataSync()[0];
           const idx = prob > 0.5 ? 1 : 0;
           outEl.innerHTML = `${CLASES[idx]} <small style="opacity:.8">(p=${prob.toFixed(2)})</small>`;
@@ -114,17 +148,25 @@
     requestAnimationFrame(loop);
   }
 
+  // --- Inicio automático ---
   try{
     status.textContent = 'Cargando modelo…';
     modelo = await loadModelFixed();
     status.textContent = 'Modelo cargado. Abriendo cámara…';
-    await startCamera();
+    await startCamera(currentFacing);
     status.textContent = 'Listo: prediciendo en tiempo real.';
     requestAnimationFrame(loop);
   }catch(e){
     console.error(e);
     status.textContent = 'Error: ' + e.message;
   }
+
+  // Botón “Voltear cámara” (siempre visible)
+  btnFlip.addEventListener('click', async () => {
+    btnFlip.disabled = true;
+    try{ await toggleCamera(); }
+    finally{ btnFlip.disabled = false; }
+  });
 })();
 </script>
 </body>
